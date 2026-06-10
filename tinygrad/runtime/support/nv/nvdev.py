@@ -71,8 +71,8 @@ class NVMemoryManager(MemoryManager):
   def on_range_mapped(self): self.dev.NV_VIRTUAL_FUNCTION_PRIV_MMU_INVALIDATE.write((1 << 0) | (1 << 1) | (1 << 6) | (1 << 31))
 
 class NVDev:
-  def __init__(self, pci_dev:PCIDevice):
-    self.pci_dev, self.devfmt, self.mmio = pci_dev, pci_dev.pcibus, pci_dev.map_bar(0, fmt='I')
+  def __init__(self, pci_dev:PCIDevice, vram_bar:int=1):
+    self.pci_dev, self.devfmt, self.vram_bar, self.mmio = pci_dev, pci_dev.pcibus, vram_bar, pci_dev.map_bar(0, fmt='I')
 
     self.smi_dev, self.is_booting, self.is_err_state = False, True, False
     self._early_ip_init()
@@ -101,23 +101,31 @@ class NVDev:
     self.include("dev_fb", "tu102")
     self.include("dev_gc6_island", "ga102")
 
+    did_reset = False
     if (needs_reset:=self.reg("NV_PFB_PRI_MMU_WPR2_ADDR_HI").read() != 0):
-      self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) & ~pci.PCI_COMMAND_MASTER, 2)
-      if DEBUG >= 2: print(f"nv {self.devfmt}: WPR2 is up. Issuing a full reset.", flush=True)
-      self.pci_dev.reset()
-      time.sleep(0.1) # wait until device can respond again
+      if self.devfmt.startswith("usb") and getenv("NV_SKIP_RESET", 1):
+        # In-process reset doesn't recover the USB4/TB path (the dext re-enumerates and this session's mappings go stale):
+        # run extra/usbgpu/reset_egpu.py before starting instead, which FLRs in a separate process.
+        if DEBUG >= 2: print(f"nv {self.devfmt}: WPR2 is up. Skipping full reset on USB/TinyGPU path.", flush=True)
+      else:
+        self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) & ~pci.PCI_COMMAND_MASTER, 2)
+        if DEBUG >= 2: print(f"nv {self.devfmt}: WPR2 is up. Issuing a full reset.", flush=True)
+        self.pci_dev.reset()
+        did_reset = True
+        time.sleep(0.1) # wait until device can respond again
 
     self.pci_dev.write_config_flush(pci.PCI_COMMAND, self.pci_dev.read_config(pci.PCI_COMMAND, 2) | pci.PCI_COMMAND_MASTER, 2)
     self.chip_id = self.reg("NV_PMC_BOOT_0").read()
+    if self.chip_id == 0xffffffff: raise RuntimeError("NV MMIO reads all ones; power-cycle the eGPU and check BAR mapping")
     self.chip_details = self.reg("NV_PMC_BOOT_42").read_bitfields()
-    self.chip_name = {0x17: "GA1", 0x19: "AD1", 0x1b: "GB2"}[self.chip_details['architecture']] + f"{self.chip_details['implementation']:02d}"
+    self.chip_name = {0x17: "GA1", 0x19: "AD1", 0x1b: "GB2", 0x3f: "GB2"}[self.chip_details['architecture']] + f"{self.chip_details['implementation']:02d}"
     self.fw_name = {"GB2": "gb202", "AD1": "ad102", "GA1": "ga102"}[self.chip_name[:3]]
     self.mmu_ver, self.fmc_boot = (3, True) if self.chip_details['architecture'] >= 0x1a else (2, False)
 
     self.flcn:NV_FLCN|NV_FLCN_COT = NV_FLCN_COT(self) if self.fmc_boot else NV_FLCN(self)
     self.gsp:NV_GSP = NV_GSP(self)
 
-    if needs_reset: self.flcn.wait_for_reset()
+    if did_reset: self.flcn.wait_for_reset()
 
   def _early_mmu_init(self):
     self.include("dev_vm", "tu102")
@@ -129,7 +137,7 @@ class NVDev:
 
     self.vram_size = self.reg("NV_PGC6_AON_SECURE_SCRATCH_GROUP_42").read() << 20
 
-    self.vram, self.mmio = self.pci_dev.map_bar(1), self.pci_dev.map_bar(0, fmt='I')
+    self.vram, self.mmio = self.pci_dev.map_bar(self.vram_bar), self.pci_dev.map_bar(0, fmt='I')
     self.large_bar = self.vram.nbytes >= self.vram_size
 
     # UVM depth   HW level                            VA bits
@@ -153,7 +161,7 @@ class NVDev:
     else:
       paddr = self.mm.palloc(sz, boot=False)
       view = self.vram.view(paddr, sz)
-      sysaddr = [self.pci_dev.bar_info(1)[0] + paddr + i * 0x1000 for i in range(sz // 0x1000)]
+      sysaddr = [self.pci_dev.bar_info(self.vram_bar)[0] + paddr + i * 0x1000 for i in range(sz // 0x1000)]
     if data is not None: view[:size] = data
     return view, paddr, sysaddr
 

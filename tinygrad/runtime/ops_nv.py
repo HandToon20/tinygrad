@@ -7,7 +7,7 @@ from tinygrad.runtime.support.hcq import HCQCompiled, HCQAllocator, HCQBuffer, H
 from tinygrad.runtime.support.hcq import MMIOInterface, FileIOInterface, hcq_filter_visible_devices, hcq_profile
 from tinygrad.uop.ops import sint
 from tinygrad.device import Compiled, BufferSpec
-from tinygrad.helpers import getenv, mv_address, round_up, data64, data64_le, prod, OSX, hi32, lo32, PROFILE, ContextVar, VIZ, ProfileEvent
+from tinygrad.helpers import getenv, mv_address, round_up, data64, data64_le, prod, OSX, hi32, lo32, DEBUG, PROFILE, ContextVar, VIZ, ProfileEvent
 from tinygrad.renderer.ptx import PTXRenderer
 from tinygrad.renderer.cstyle import CUDARenderer, NVCCRenderer
 from tinygrad.runtime.autogen import nv_570, nv_580, mesa
@@ -118,8 +118,12 @@ class NVCommandQueue(HWQueue[HCQSignal, 'NVDevice', 'NVProgram', 'NVArgsState'])
       cmdq_wptr = (cmdq_addr - dev.cmdq_page.va_addr) // 4
       dev.cmdq[cmdq_wptr : cmdq_wptr + len(self._q)] = array.array('I', self._q)
 
-    gpfifo.ring[gpfifo.put_value % gpfifo.entries_count] = (cmdq_addr//4 << 2) | (len(self._q) << 42) | (1 << 41)
+    ring_entry = (cmdq_addr//4 << 2) | (len(self._q) << 42) | (1 << 41)
+    gpfifo.ring[gpfifo.put_value % gpfifo.entries_count] = ring_entry
     gpfifo.gpput[0] = (gpfifo.put_value + 1) % gpfifo.entries_count
+    if DEBUG >= 2:
+      print(f"nv submit token={gpfifo.token:#x} put={gpfifo.put_value + 1} gpget={_gpfifo_read_dbg(gpfifo.gpget)} "
+            f"gpput={_gpfifo_read_dbg(gpfifo.gpput)} cmdq={cmdq_addr:#x} words={len(self._q)} ring={ring_entry:#x}", flush=True)
 
     System.memory_barrier()
     dev.gpu_mmio[0x90 // 4] = gpfifo.token
@@ -360,10 +364,15 @@ class NVAllocator(HCQAllocator['NVDevice']):
 @dataclass
 class GPFifo:
   ring: MMIOInterface
+  gpget: MMIOInterface
   gpput: MMIOInterface
   entries_count: int
   token: int
   put_value: int = 0
+
+def _gpfifo_read_dbg(mm:MMIOInterface) -> int|str:
+  try: return mm[0]
+  except Exception as e: return f"read-error({e})"
 
 class NVKIface:
   root = None
@@ -554,8 +563,10 @@ class PCIIface(PCIIfaceBase):
   def __init__(self, dev, dev_id):
     # PCIIface's MAP_FIXED mmap will overwrite UVM allocations made by NVKIface, so don't try PCIIface if kernel driver was already used.
     if NVKIface.root is not None: raise RuntimeError("Cannot use PCIIface after NVKIface has been initialized (would corrupt UVM memory)")
-    super().__init__(dev, dev_id, vendor=0x10de, devices=((0xff00, (0x2200,0x2400,0x2500,0x2600,0x2700,0x2800,0x2b00,0x2c00,0x2d00,0x2f00)),),
-      base_class=0x03, vram_bar=1, va_start=NVMemoryManager.va_allocator.base, va_size=NVMemoryManager.va_allocator.size, dev_impl_t=NVDev)
+    vram_bar = getenv("NV_VRAM_BAR", 1)
+    super().__init__(dev, dev_id, vendor=0x10de, devices=((0xff00, (0x2200,0x2400,0x2500,0x2600,0x2700,0x2800,0x2b00,0x2c00,0x2d00,0x2f00,0x3f00)),),
+      base_class=0x03, vram_bar=vram_bar, va_start=NVMemoryManager.va_allocator.base, va_size=NVMemoryManager.va_allocator.size,
+      dev_impl_t=functools.partial(NVDev, vram_bar=vram_bar))
 
     self.root, self.gpu_instance = 0xc1000000, 0
     self.rm_alloc(0, nv_gpu.NV01_ROOT, nv_gpu.NV0000_ALLOC_PARAMETERS())
@@ -564,7 +575,14 @@ class PCIIface(PCIIfaceBase):
     self.gpfifo_class, self.compute_class, self.dma_class = (gsp:=self.dev_impl.gsp).gpfifo_class, gsp.compute_class, gsp.dma_class
     self.viddec_class = None
 
-  def setup_usermode(self): return 0xce000000, self.pci_dev.map_bar(bar=0, fmt='I', off=0xbb0000, size=0x10000)
+  def setup_usermode(self):
+    if getenv("NV_ALLOC_USERMODE", 1):
+      usermode_class = next(c for c in [nv_gpu.BLACKWELL_USERMODE_A, nv_gpu.HOPPER_USERMODE_A, nv_gpu.TURING_USERMODE_A]
+                            if c in self.dev_impl.gsp.nvclasses)
+      usermode = self.rm_alloc(self.dev.subdevice, usermode_class)
+    else:
+      usermode = 0xce000000
+    return usermode, self.pci_dev.map_bar(bar=0, fmt='I', off=getenv("NV_USERMODE_BAR0_OFF", 0xbb0000), size=0x10000)
   def setup_vm(self, vaspace): pass
   def setup_gpfifo_vm(self, gpfifo): pass
 
@@ -659,8 +677,11 @@ class NVDevice(HCQCompiled[NVSignal]):
       nv_gpu.NVC36F_CTRL_CMD_GPFIFO_GET_WORK_SUBMIT_TOKEN_PARAMS(workSubmitToken=-1))
     if ctxshare != 0: self.iface.setup_gpfifo_vm(gpfifo)
 
+    gpfifo_control = nv_gpu.BlackwellAControlGPFifo if self.iface.gpfifo_class >= nv_gpu.BLACKWELL_CHANNEL_GPFIFO_A else nv_gpu.AmpereAControlGPFifo
+    gpget_off = getattr(gpfifo_control, 'GPGet', getattr(gpfifo_control, 'GPPut')).offset
     return GPFifo(ring=gpfifo_area.cpu_view().view(offset, entries*8, fmt='Q'), entries_count=entries, token=ws_token_params.workSubmitToken,
-                  gpput=gpfifo_area.cpu_view().view(offset + entries*8 + getattr(nv_gpu.AmpereAControlGPFifo, 'GPPut').offset, fmt='I'))
+                  gpget=gpfifo_area.cpu_view().view(offset + entries*8 + gpget_off, fmt='I'),
+                  gpput=gpfifo_area.cpu_view().view(offset + entries*8 + getattr(gpfifo_control, 'GPPut').offset, fmt='I'))
 
   def _query_gpu_info(self, *reqs):
     nvrs = [getattr(nv_gpu,'NV2080_CTRL_GR_INFO_INDEX_'+r.upper(), getattr(nv_gpu,'NV2080_CTRL_GR_INFO_INDEX_LITTER_'+r.upper(), None)) for r in reqs]
@@ -738,15 +759,28 @@ class NVDevice(HCQCompiled[NVSignal]):
     # TODO: Restore the GPU using NV83DE_CTRL_CMD_CLEAR_ALL_SM_ERROR_STATES if needed.
 
     report = []
-    sm_errors = self.iface.rm_control(self.debugger, nv_gpu.NV83DE_CTRL_CMD_DEBUG_READ_ALL_SM_ERROR_STATES,
-      nv_gpu.NV83DE_CTRL_DEBUG_READ_ALL_SM_ERROR_STATES_PARAMS(hTargetChannel=self.debug_channel, numSMsToRead=100))
+    for name in ["compute_gpfifo", "dma_gpfifo", "vid_gpfifo"]:
+      if hasattr(self, name):
+        gpfifo = getattr(self, name)
+        report += [f"{name}: token={gpfifo.token:#x} put_value={gpfifo.put_value} "
+                   f"gpget={_gpfifo_read_dbg(gpfifo.gpget)} gpput={_gpfifo_read_dbg(gpfifo.gpput)}"]
+    report += [f"timeline: wanted={self.timeline_value - 1} value={self.timeline_signal.value}"]
+    try:
+      sm_errors = self.iface.rm_control(self.debugger, nv_gpu.NV83DE_CTRL_CMD_DEBUG_READ_ALL_SM_ERROR_STATES,
+        nv_gpu.NV83DE_CTRL_DEBUG_READ_ALL_SM_ERROR_STATES_PARAMS(hTargetChannel=self.debug_channel, numSMsToRead=100))
+    except Exception as e:
+      report += [f"SM debug read failed: {type(e).__name__}: {e}"]
+      raise RuntimeError("\n".join(report)) from e
 
     if sm_errors.mmuFault.valid:
-      mmu = self.iface.rm_control(self.debugger, nv_gpu.NV83DE_CTRL_CMD_DEBUG_READ_MMU_FAULT_INFO,
-        nv_gpu.NV83DE_CTRL_DEBUG_READ_MMU_FAULT_INFO_PARAMS())
-      for i in range(mmu.count):
-        pfinfo = mmu.mmuFaultInfoList[i]
-        report += [f"MMU fault: 0x{pfinfo.faultAddress:X} | {NV_PFAULT_FAULT_TYPE[pfinfo.faultType]} | {NV_PFAULT_ACCESS_TYPE[pfinfo.accessType]}"]
+      try:
+        mmu = self.iface.rm_control(self.debugger, nv_gpu.NV83DE_CTRL_CMD_DEBUG_READ_MMU_FAULT_INFO,
+          nv_gpu.NV83DE_CTRL_DEBUG_READ_MMU_FAULT_INFO_PARAMS())
+        for i in range(mmu.count):
+          pfinfo = mmu.mmuFaultInfoList[i]
+          report += [f"MMU fault: 0x{pfinfo.faultAddress:X} | {NV_PFAULT_FAULT_TYPE[pfinfo.faultType]} | {NV_PFAULT_ACCESS_TYPE[pfinfo.accessType]}"]
+      except Exception as e:
+        report += [f"MMU debug read failed: {type(e).__name__}: {e}"]
     else:
       for i, e in enumerate(sm_errors.smErrorStateArray):
         if e.hwwGlobalEsr or e.hwwWarpEsr: report += [f"SM {i} fault: esr={e.hwwGlobalEsr} warp_esr={e.hwwWarpEsr:#x} warp_pc={e.hwwWarpEsrPc64:#x}"]

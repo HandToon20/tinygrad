@@ -268,6 +268,9 @@ class PCIIfaceBase:
       return HCQBuffer(vaddr, size, meta=PCIAllocationMeta(mapping, has_cpu_mapping=True, hMemory=paddrs[0]), view=memview, owner=self.dev)
 
     mapping = self.dev_impl.mm.valloc(size:=round_up(size, 0x1000), uncached=uncached, contiguous=cpu_access)
+    if cpu_access and mapping.paddrs[0][0] + mapping.size > (bar_sz:=self.pci_dev.bar_info(self.vram_bar)[1]):
+      raise RuntimeError(f"cpu_access alloc at paddr {mapping.paddrs[0][0]:#x}+{mapping.size:#x} is beyond vram bar {self.vram_bar} "
+                         f"window ({bar_sz:#x} bytes): accesses would be silently dropped. Is the vram bar correct?")
     barview = self.pci_dev.map_bar(bar=self.vram_bar, off=mapping.paddrs[0][0], size=mapping.size) if cpu_access else None
     return HCQBuffer(mapping.va_addr, size, view=barview, meta=PCIAllocationMeta(mapping, cpu_access, hMemory=mapping.paddrs[0][0]), owner=self.dev)
 
@@ -387,7 +390,8 @@ class RemotePCIDevice(PCIDevice):
     return unwrap(self._rpc(self.sock, self.dev_id, cmd, offset, size, bar=idx, readout_size=size)[2])
   def _bulk_write(self, cmd:int, idx:int, offset:int, data:bytes):
     RemotePCIDevice._bulk_sent += len(data)
-    self.sock.sendall(struct.pack('<BIIQQQ', cmd, self.dev_id, idx, offset, len(data), 0) + data)
+    self.sock.sendall(struct.pack('<BIIQQQ', cmd, self.dev_id, idx, offset, len(data), 0))
+    for i in range(0, len(data), 1 << 20): self.sock.sendall(data[i:i+(1 << 20)])
 
   def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
     paddrs_len, handle, _, _ = self._rpc(self.sock, self.dev_id, RemoteCmd.MAP_SYSMEM, size, int(contiguous))
@@ -428,6 +432,10 @@ class APLRemotePCIDevice(RemotePCIDevice):
       time.sleep(0.05)
     else: raise RuntimeError(f"Failed to connect to TinyGPU server at {sock_path}.")
     super().__init__(devpref, "usb4", sock=sock)
+
+  def resize_bar(self, bar_idx:int):
+    # Resizing a BAR underneath the macOS dext's live mapping breaks it, and USB4/TB windows can't fit a fully-resized BAR anyway.
+    if getenv("APL_RESIZE_BAR", 0): super().resize_bar(bar_idx)
 
   def alloc_sysmem(self, size:int, vaddr:int=0, contiguous:bool=False) -> tuple[MMIOInterface, list[int]]:
     mapped_size, _, _, fd = self._rpc(self.sock, self.dev_id, RemoteCmd.MAP_SYSMEM_FD, size, int(contiguous), has_fd=True)

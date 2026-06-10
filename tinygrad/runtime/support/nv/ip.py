@@ -2,7 +2,7 @@ from __future__ import annotations
 import ctypes, time, array, struct, itertools, dataclasses
 from typing import cast, Any
 from tinygrad.runtime.autogen import nv, nv_570 as nv_gpu, pci
-from tinygrad.helpers import lo32, hi32, DEBUG, round_up, round_down, fetch_fw, wait_cond, ceildiv
+from tinygrad.helpers import lo32, hi32, DEBUG, getenv, round_up, round_down, fetch_fw, wait_cond, ceildiv
 from tinygrad.runtime.support.system import System, MMIOInterface
 from tinygrad.runtime.support.elf import elf_loader
 
@@ -284,7 +284,11 @@ class NV_FLCN(NV_IP):
 class NV_FLCN_COT(NV_IP):
   def wait_for_reset(self):
     self.nvdev.include("dev_therm", "gb202")
-    wait_cond(lambda _: self.nvdev.NV_THERM_I2CS_SCRATCH.read() == 0xff, "waiting for reset")
+    if self.nvdev.devfmt.startswith("usb") and getenv("NV_BYPASS_FLCN_RESET_WAIT", 1):
+      if DEBUG >= 2: print(f"nv {self.nvdev.devfmt}: bypassing FLCN reset wait on USB/TinyGPU path", flush=True)
+      return True
+    wait_cond(lambda: self.nvdev.NV_THERM_I2CS_SCRATCH.read() == 0xff, msg="waiting for reset")
+    return True
 
   def init_sw(self):
     self.nvdev.include("dev_gsp", "ga102")
@@ -337,7 +341,17 @@ class NV_FLCN_COT(NV_IP):
     self.nvdev.NV_PFSP_QUEUE_HEAD[0].write(0)
 
     # Waiting for a response
-    wait_cond(lambda: self.nvdev.NV_PFSP_MSGQ_HEAD[0].read() != self.nvdev.NV_PFSP_MSGQ_TAIL[0].read(), msg="FSP didn't respond to message")
+    fsp_timeout_ms = getenv("NV_FSP_TIMEOUT_MS", 30000 if self.nvdev.devfmt.startswith("usb") else 10000)
+    try:
+      wait_cond(lambda: self.nvdev.NV_PFSP_MSGQ_HEAD[0].read() != self.nvdev.NV_PFSP_MSGQ_TAIL[0].read(), timeout_ms=fsp_timeout_ms,
+        msg="FSP didn't respond to message")
+    except TimeoutError as e:
+      fsp_regs = {
+        "queue_head": self.nvdev.NV_PFSP_QUEUE_HEAD[0].read(), "queue_tail": self.nvdev.NV_PFSP_QUEUE_TAIL[0].read(),
+        "msgq_head": self.nvdev.NV_PFSP_MSGQ_HEAD[0].read(), "msgq_tail": self.nvdev.NV_PFSP_MSGQ_TAIL[0].read(),
+        "falcon_hwcfg2": self.nvdev.NV_PFALCON_FALCON_HWCFG2.with_base(self.falcon).read(),
+        "riscv_cpuctl": self.nvdev.NV_PRISCV_RISCV_CPUCTL.with_base(self.falcon).read()}
+      raise TimeoutError(f"{e}. FSP state: " + ", ".join(f"{k}={v:#x}" for k,v in fsp_regs.items())) from e
 
     self.nvdev.NV_PFSP_EMEMC[0].write(offs=0, blk=0, aincw=0, aincr=1)
     self.nvdev.NV_PFSP_MSGQ_TAIL[0].write(self.nvdev.NV_PFSP_MSGQ_HEAD[0].read())
@@ -357,7 +371,26 @@ class NV_GSP(NV_IP):
     match self.nvdev.chip_name[:2]:
       case "AD": self.compute_class = nv_gpu.ADA_COMPUTE_A
       case "GB":
-        self.gpfifo_class,self.compute_class,self.dma_class=nv_gpu.BLACKWELL_CHANNEL_GPFIFO_A,nv_gpu.BLACKWELL_COMPUTE_B,nv_gpu.BLACKWELL_DMA_COPY_B
+        match getenv("NV_BLACKWELL_CLASS", "A" if self.nvdev.devfmt.startswith("usb") else "B").upper():
+          case "A":
+            self.gpfifo_class,self.compute_class,self.dma_class=nv_gpu.BLACKWELL_CHANNEL_GPFIFO_A,nv_gpu.BLACKWELL_COMPUTE_A,nv_gpu.BLACKWELL_DMA_COPY_A
+          case "B":
+            self.gpfifo_class,self.compute_class,self.dma_class=nv_gpu.BLACKWELL_CHANNEL_GPFIFO_A,nv_gpu.BLACKWELL_COMPUTE_B,nv_gpu.BLACKWELL_DMA_COPY_B
+          case cls: raise RuntimeError(f"unsupported NV_BLACKWELL_CLASS={cls!r}, expected 'A' or 'B'")
+
+  def select_classes(self, dev:int):
+    params = self.rpc_rm_control(hObject=dev, cmd=nv_gpu.NV0080_CTRL_CMD_GPU_GET_CLASSLIST_V2,
+      params=nv_gpu.NV0080_CTRL_GPU_GET_CLASSLIST_V2_PARAMS())
+    self.nvclasses = {params.classList[i] for i in range(params.numClasses)}
+    def pick(name, candidates):
+      if (cls:=next((c for c in candidates if c in self.nvclasses), None)) is None:
+        raise RuntimeError(f"no supported NV {name} class found in {[hex(c) for c in sorted(self.nvclasses)]}")
+      return cls
+    # Prefer GPFIFO_A: upstream uses it on GB202 (desktop 5090) and it's field-proven there; GPFIFO_B USERD/doorbell semantics are unverified.
+    self.gpfifo_class = pick("GPFIFO", [nv_gpu.BLACKWELL_CHANNEL_GPFIFO_A, nv_gpu.BLACKWELL_CHANNEL_GPFIFO_B, nv_gpu.AMPERE_CHANNEL_GPFIFO_A])
+    self.compute_class = pick("compute", [nv_gpu.BLACKWELL_COMPUTE_B, nv_gpu.BLACKWELL_COMPUTE_A, nv_gpu.ADA_COMPUTE_A, nv_gpu.AMPERE_COMPUTE_B])
+    self.dma_class = pick("DMA", [nv_gpu.BLACKWELL_DMA_COPY_B, nv_gpu.BLACKWELL_DMA_COPY_A, nv_gpu.AMPERE_DMA_COPY_B])
+    if DEBUG >= 2: print(f"nv {self.nvdev.devfmt}: selected classes gpfifo={self.gpfifo_class:#x} compute={self.compute_class:#x} dma={self.dma_class:#x}")
 
   def init_rm_args(self, queue_size=0x40000):
     # Alloc queues
@@ -399,7 +432,12 @@ class NV_GSP(NV_IP):
   def init_gsp_image(self):
     _, sections, _ = elf_loader(fetch_fw("nvidia/ga102/gsp", "gsp-570.144.bin", "a8c3ebeed280323aedb51c061f321e73379cce7a9ae643a33dd03915df027f7f"))
     self.gsp_image = next((sh.content for sh in sections if sh.name == ".fwimage"))
-    signature = next((sh.content for sh in sections if sh.name == (f".fwsignature_{self.nvdev.chip_name[:4].lower()}x")))
+    sig_family = "gb20" if self.nvdev.chip_name.startswith("GB2") else self.nvdev.chip_name[:4].lower()
+    sig_name = f".fwsignature_{sig_family}x"
+    signature = next((sh.content for sh in sections if sh.name == sig_name), None)
+    if signature is None:
+      available = ', '.join(sh.name for sh in sections if sh.name.startswith(".fwsignature_"))
+      raise RuntimeError(f"Missing GSP firmware signature {sig_name} for {self.nvdev.chip_name}. Available: {available}")
 
     # Build radix3
     npages = [0, 0, 0, round_up(len(self.gsp_image), 0x1000) // 0x1000]
@@ -467,6 +505,7 @@ class NV_GSP(NV_IP):
     self.rpc_rm_alloc(hParent=0x0, hClass=0x0, params=nv_gpu.NV0000_ALLOC_PARAMETERS())
     dev = self.rpc_rm_alloc(hParent=self.priv_root, hClass=nv_gpu.NV01_DEVICE_0, params=nv_gpu.NV0080_ALLOC_PARAMETERS(hClientShare=self.priv_root))
     subdev = self.rpc_rm_alloc(hParent=dev, hClass=nv_gpu.NV20_SUBDEVICE_0, params=nv_gpu.NV2080_ALLOC_PARAMETERS())
+    self.select_classes(dev)
     vaspace = self.rpc_rm_alloc(hParent=dev, hClass=nv_gpu.FERMI_VASPACE_A, params=nv_gpu.NV_VASPACE_ALLOCATION_PARAMETERS())
 
     # reserve 512MB for the reserved PDES
@@ -499,8 +538,9 @@ class NV_GSP(NV_IP):
       11: GRBufDesc(cfgs_sizes[10], phys=True, virt=True)} # NOTE: 11 reuses cfgs_sizes[10]
     self.promote_ctx(self.priv_root, subdev, ch_gpfifo, {k:v for k, v in self.grctx_bufs.items() if not v.local})
 
-    self.rpc_rm_alloc(hParent=ch_gpfifo, hClass=self.compute_class, params=None)
-    self.rpc_rm_alloc(hParent=ch_gpfifo, hClass=self.dma_class, params=None)
+    if not (self.nvdev.devfmt.startswith("usb") and self.nvdev.chip_name.startswith("GB2") and getenv("NV_SKIP_GOLDEN_ENGINES", 0)):
+      self.rpc_rm_alloc(hParent=ch_gpfifo, hClass=self.compute_class, params=None)
+      self.rpc_rm_alloc(hParent=ch_gpfifo, hClass=self.dma_class, params=None)
 
   def init_hw(self):
     self.stat_q = NVRpcQueue(self, self.stat_q_view, self.cmd_q_view)
@@ -514,7 +554,11 @@ class NV_GSP(NV_IP):
     self.priv_root = 0xc1e00004
     self.init_golden_image()
 
-  def fini_hw(self): self.rpc_unloading_guest_driver()
+  def fini_hw(self):
+    # On USB4/TB, GSP's clean unload leaves the link in a state where the next GSP boot drops off the bus (no software
+    # recovery found). Leaving GSP resident and FLRing before the next run (extra/usbgpu/reset_egpu.py) is the reliable cycle.
+    if self.nvdev.devfmt.startswith("usb") and getenv("NV_USB_SKIP_UNLOAD", 1): return
+    self.rpc_unloading_guest_driver()
 
   ### RPCs
 
@@ -554,7 +598,8 @@ class NV_GSP(NV_IP):
     if hClass == nv_gpu.NV20_SUBDEVICE_0: self.subdevice = obj # save subdevice handle
     if hClass == self.compute_class and client != self.priv_root:
       phys_gr_ctx = self.promote_ctx(client, self.subdevice, hParent, {k:v for k,v in self.grctx_bufs.items() if k in [0, 1, 2]}, virt=False)
-      self.promote_ctx(client, self.subdevice, hParent, {k:v for k,v in self.grctx_bufs.items() if k in [0, 1, 2]}, phys_gr_ctx, phys=False)
+      if not (self.nvdev.devfmt.startswith("usb") and self.nvdev.chip_name.startswith("GB2") and getenv("NV_SKIP_SECOND_CTX_PROMOTE", 0)):
+        self.promote_ctx(client, self.subdevice, hParent, {k:v for k,v in self.grctx_bufs.items() if k in [0, 1, 2]}, phys_gr_ctx, phys=False)
     return obj if hClass != nv_gpu.NV1_ROOT else client
 
   def rpc_rm_control(self, hObject:int, cmd:int, params:Any, client=None, extra=None):
@@ -590,7 +635,7 @@ class NV_GSP(NV_IP):
     def bdf_as_int(s): return 0x000 if s.startswith("usb") or s.startswith("remote") else (int(s[5:7],16)<<8) | (int(s[8:10],16)<<3) | int(s[-1],16)
 
     pcidev = self.nvdev.pci_dev
-    data = nv.GspSystemInfo(gpuPhysAddr=pcidev.bar_info(0)[0], gpuPhysFbAddr=pcidev.bar_info(1)[0], gpuPhysInstAddr=pcidev.bar_info(3)[0],
+    data = nv.GspSystemInfo(gpuPhysAddr=pcidev.bar_info(0)[0], gpuPhysFbAddr=pcidev.bar_info(self.nvdev.vram_bar)[0], gpuPhysInstAddr=pcidev.bar_info(3)[0],
       pciConfigMirrorBase=[0x88000, 0x92000][self.nvdev.fmc_boot], pciConfigMirrorSize=0x1000, nvDomainBusDeviceFunc=bdf_as_int(self.nvdev.devfmt),
       bIsPassthru=1, PCIDeviceID=pcidev.read_config(pci.PCI_VENDOR_ID, 4), PCISubDeviceID=pcidev.read_config(pci.PCI_SUBSYSTEM_VENDOR_ID, 4),
       PCIRevisionID=pcidev.read_config(pci.PCI_REVISION_ID, 1), maxUserVa=0x7ffffffff000)
@@ -603,6 +648,8 @@ class NV_GSP(NV_IP):
 
   def rpc_set_registry_table(self):
     table = {'RMForcePcieConfigSave': 0x1, 'RMSecBusResetEnable': 0x1}
+    if self.nvdev.devfmt.startswith("usb") or self.nvdev.devfmt.startswith("remote"):
+      table.update({'PCIEPowerControl': 0x2, 'RMSetGpuSpeedFull': 0x1})
     entries_bytes, data_bytes = bytes(), bytes()
     hdr_size, entries_size = ctypes.sizeof(nv.PACKED_REGISTRY_TABLE), ctypes.sizeof(nv.PACKED_REGISTRY_ENTRY) * len(table)
 
