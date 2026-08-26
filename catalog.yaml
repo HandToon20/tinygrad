@@ -8,7 +8,7 @@
 
 repo: tinygrad
 ecosystem: personal
-status: active  # dev:inferred
+status: active
 
 targets:
   - id: dagger
