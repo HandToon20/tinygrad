@@ -69,3 +69,6 @@ mutants
 dagre/
 graphlib/
 uv.lock
+
+# LIM-49 triage
+Python/
